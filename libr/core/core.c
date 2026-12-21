@@ -429,6 +429,21 @@ static const char *str_callback(RNum *user, ut64 off, bool *ok) {
 
 #include "numvars.inc.c"
 
+R_IPI R_UNOWNED RPrint *core_format_init(R_OUT RCoreFormat *format, RCore *core, ut64 addr, const char *fmt, RAnalOp * R_NULLABLE op) {
+	RPrint *p = core->print;
+	const char *spec = r_print_format_byname (p, fmt);
+	format->spec = spec? spec: fmt;
+	if (!strpbrk (format->spec, "[?")) {
+		return p;
+	}
+	// Evaluate array expressions at the data address, including in nested formats.
+	format->ctx = (RCoreNumContext) { core, &format->num, addr, op };
+	format->num = (RNum) { .callback = numvar_context_callback, .userptr = &format->ctx, .value = p->num->value };
+	format->printer = *p;
+	format->printer.num = &format->num;
+	return &format->printer;
+}
+
 R_API RCore *r_core_new(void) {
 	RCore *c = R_NEW0 (RCore);
 	if (!r_core_init (c)) {
@@ -1754,15 +1769,8 @@ static int r_core_print_offsize(void *p, ut64 addr) {
 /**
  * Disassemble one instruction at specified address.
  */
-static int __disasm(void *_core, ut64 addr) {
-	RCore *core = _core;
-	ut64 prevaddr = core->addr;
-
-	r_core_seek (core, addr, true);
-	int len = r_core_print_disasm_instructions (core, 0, 1);
-	r_core_seek (core, prevaddr, true);
-
-	return len;
+static int __disasm(void *core, ut64 addr) {
+	return r_core_print_disasm_instructions_with_buf (core, addr, NULL, 0, 1);
 }
 
 static void update_sdb(RCore *core) {
@@ -2539,6 +2547,18 @@ R_API RFlagItem *r_core_flag_get_by_spaces(RFlag *f, bool prionospace, ut64 off)
 	return fi;
 }
 
+static void ev_ioclose_cb(REvent *ev, int type, void *user, void *data) {
+	RCorePriv *priv = user;
+	RCoreFileOpen *opening;
+	for (opening = priv->opening; opening; opening = opening->prev) {
+		if (opening->first == data) {
+			opening->first = NULL;
+		} else if (opening->pending) {
+			r_list_delete_data (opening->pending, data);
+		}
+	}
+}
+
 static void ev_iowrite_cb(REvent *ev, int type, void *user, void *data) {
 	RCore *core = user;
 	REventIOWrite *iow = data;
@@ -2812,6 +2832,7 @@ R_API bool r_core_init(RCore *core) {
 	r_cons_bind (core->cons, &core->bin->consb);
 	r_bin_set_user_ptr (core->bin, core);
 	core->io = r_io_new ();
+	r_event_hook (core->io->event, R_EVENT_IO_CLOSE, ev_ioclose_cb, priv);
 	r_event_hook (core->io->event, R_EVENT_IO_WRITE, ev_iowrite_cb, core);
 	core->io->ff = 1;
 	core->search = r_search_new (R_SEARCH_KEYWORD);

@@ -246,6 +246,26 @@ EXPECT=<<EOF
 EOF
 RUN
 
+NAME=prim RGB and RGBA mosaic
+FILE=malloc://8
+CMDS=<<EOF
+e hex.cols=2
+e scr.color=3
+wx ff0000ff00ffffff
+b 8
+prim4
+b 6
+prim
+e scr.color=0
+prim
+EOF
+EXPECT=<<EOF
+[0m[38;2;255;0;0m[48;2;0;255;255m▌[0m
+[0m[38;2;255;0;0m[48;2;255;0;255m▌[0m
+,*
+EOF
+RUN
+
 NAME=prib4 monochrome with partial cells
 FILE=malloc://64
 CMDS=<<EOF
@@ -1321,5 +1341,22 @@ EXPECT=<<EOF
 2
 1
 2
+EOF
+RUN
+
+NAME=pg gadget commands cannot change gadgets
+FILE=malloc://64
+CMDS=<<EOF
+e scr.gadgets=false
+pg 1 10 10 pg-*
+pg 1 10 10 pg
+pg > /dev/null
+pg*~?
+EOF
+EXPECT=<<EOF
+2
+EOF
+EXPECT_ERR=<<EOF
+ERROR: Gadgets cannot be changed from a gadget command
 EOF
 RUN

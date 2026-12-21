@@ -150,11 +150,12 @@ static RCoreHelpMessage help_msg_pF = {
 };
 
 static RCoreHelpMessage help_msg_pri = {
-	"Usage: pri", "[abcn1234rsg]", "print raw images (source row width in pixels: hex.cols)",
+	"Usage: pri", "[abcmn1234rsg]", "print raw images (source row width in pixels: hex.cols)",
 	"prin", "t [msg]", "print a message",
 	"pria", "[4]", "RGB/RGBA image as ASCII characters",
 	"prib", "[4]", "RGB/RGBA image as truecolor Braille (2x4 pixels per cell, monochrome with scr.color=0)",
 	"pric", "[4]", "RGB/RGBA image as truecolor ASCII (plain ASCII with scr.color=0)",
+	"prim", "[4]", "RGB/RGBA truecolor mosaic (2x4 pixels, ASCII with scr.color=0)",
 	"pri1", " [len]", "packed 1bpp bitmap as ASCII (hex.cols pixels, hex.stride bytes; 0=tight)",
 	"pri1u", " [len]", "packed 1bpp bitmap as Unicode half blocks",
 	"pri2", " [len]", "8x8 2bpp-tiles",
@@ -170,7 +171,7 @@ static RCoreHelpMessage help_msg_pr = {
 	"Usage: pr[glx]", "[size]", "print N raw bytes",
 	"prc", "[=fep..]", "print bytes as colors in palette",
 	"prg", "[?]", "print raw GUNZIPped block",
-	"pri", "[abcA12r]", "print raw image, 1bit image, honor hex.cols",
+	"pri", "[abcmA12r]", "print raw image, 1bit image, honor hex.cols",
 	"print", "[f][ln]", "print, println, printf, printfln",
 	"prl", "", "print raw with lines offsets",
 	"prx", "", "printable chars with real offset (hyew)",
@@ -2047,6 +2048,14 @@ static void cmd_print_gadget(RCore *core, const char *_input) {
 		r_cons_cmd_help (core->cons, help_msg_pg);
 		return;
 	}
+	RCorePriv *priv = core->priv;
+	if (priv->gadgets_running && (*_input == '-' || *_input == ' ' || !*_input)) {
+		// nested draws are skipped, changes would free the gadget being run
+		if (*_input) {
+			R_LOG_ERROR ("Gadgets cannot be changed from a gadget command");
+		}
+		return;
+	}
 	if (*_input == '-') { // "pg-"
 		// TODO support selecting one
 		r_list_free (core->gadgets);
@@ -2117,6 +2126,7 @@ static void cmd_print_gadget(RCore *core, const char *_input) {
 	} else if (!*_input) { // "pg"
 		RCoreGadget *g;
 		RListIter *iter;
+		priv->gadgets_running++;
 		r_list_foreach (core->gadgets, iter, g) {
 			char *res = r_core_cmd_str (core, g->cmd);
 			if (res) {
@@ -2124,6 +2134,7 @@ static void cmd_print_gadget(RCore *core, const char *_input) {
 				free (res);
 			}
 		}
+		priv->gadgets_running--;
 	} else {
 		r_cons_cmd_help (core->cons, help_msg_pg);
 	}
@@ -2973,9 +2984,7 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 			RIntervalNode *meta_node = r_meta_get_in (core->anal, ea + j, R_META_TYPE_FORMAT);
 			RAnalMetaItem *meta = meta_node? meta_node->data: NULL;
 			if (meta && meta->type == R_META_TYPE_FORMAT && meta_node->start == addr + j) {
-				r_cons_printf (core->cons, ".format %s ; size=", meta->str);
-				r_core_callf (core, "pfs %s", meta->str);
-				r_core_callf_at (core, meta_node->start, "pf %s", meta->str);
+				print_format_at (core, meta_node->start, meta->str, R_PRINT_MUSTSEE, true);
 				if (usecolor) {
 					append_both (Color_INVERT);
 				}
@@ -6006,7 +6015,7 @@ static void pr_bb(RCore *core, RAnalFunction *fcn, RAnalBlock *b, bool emu, ut64
 				if (emu && core->anal->last_disasm_reg && !jumpbb->parent_reg_arena) {
 					jumpbb->parent_reg_arena = r_reg_arena_clone (core->anal->last_disasm_reg);
 				}
-				if (jumpbb->parent_stackptr == INT_MAX) {
+				if (jumpbb->parent_stackptr == INT_MAX && jumpbb->stackptr != INT_MAX && b->stackptr != INT_MAX) {
 					jumpbb->parent_stackptr = core->anal->stackptr + b->stackptr;
 				}
 			}
@@ -6022,7 +6031,7 @@ static void pr_bb(RCore *core, RAnalFunction *fcn, RAnalBlock *b, bool emu, ut64
 				if (emu && core->anal->last_disasm_reg && !failbb->parent_reg_arena) {
 					failbb->parent_reg_arena = r_reg_arena_clone (core->anal->last_disasm_reg);
 				}
-				if (failbb->parent_stackptr == INT_MAX) {
+				if (failbb->parent_stackptr == INT_MAX && failbb->stackptr != INT_MAX && b->stackptr != INT_MAX) {
 					failbb->parent_stackptr = core->anal->stackptr + b->stackptr;
 				}
 			}
@@ -7050,6 +7059,7 @@ static void cmd_pri(RCore *core, const char *input, int l) {
 	case 'a':
 	case 'b':
 	case 'c':
+	case 'm':
 		if (input[3] == '?' || (input[3] == '4' && input[4] == '?')) {
 			const char command[] = { 'p', 'r', 'i', input[2], 0 };
 			r_cons_cmd_help_match (core->cons, help_msg_pri, command, 0, true);
