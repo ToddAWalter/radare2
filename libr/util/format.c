@@ -1884,8 +1884,9 @@ R_API int r_print_format_sizeof(RPrint *p, const char *f, int mode, int n) {
 				char *endname = NULL, *structname = NULL;
 				char tmp = 0;
 				int ret = 0;
-				if (words < idx) {
-					R_LOG_ERROR ("Index out of bounds");
+				if (idx >= words) {
+					// a leading repeat count also advances idx, so this is not always an error
+					R_LOG_DEBUG ("Missing argument %d in format", idx);
 				} else {
 					wordAtIndex = r_str_word_get0 (args, idx);
 				}
@@ -2227,7 +2228,8 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 		pj_o (pf->pj);
 		pj_ka (pf->pj, "array");
 	}
-	for (; times; times--) { // repeat N times
+	for (; times && i < input_len; times--) { // repeat N times while data is left
+		const int rep_start = i;
 		char *orig = arg;
 		int first = 1;
 		if (otimes > 1) {
@@ -2386,7 +2388,8 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 				if (n < 1 || (tmp == '*' && n < p_bits / 8)) {
 					len = 0;
 					while (tmp == '*') {
-						tmp = *++arg;
+						arg++;
+						tmp = *arg;
 					}
 					break;
 				}
@@ -2927,6 +2930,9 @@ R_API int r_print_format_internal(RPrint *p, RPrintFormat *pf, ut64 seek, const 
 		}
 		arg = orig;
 		pf->oldslide = 0;
+		if (i <= rep_start) {
+			break; // a repetition that consumes no data would repeat forever
+		}
 	}
 	if (pf->slide == 0) {
 		if (pf->pj) {

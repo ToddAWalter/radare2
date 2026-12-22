@@ -329,6 +329,7 @@ typedef struct r_disasm_state_t {
 	RAnalFunction *pdf;
 	RAnalFunction *_bbget_fcn;
 	RAnalBlock *_bbget_bb;
+	int _bbget_op;
 	const ut8 *buf;
 	ut8 *saved_block;
 	ut32 saved_blocksize;
@@ -450,13 +451,27 @@ static RAnalBlock *ds_bbat(RDisasmState *ds, RAnalFunction *fcn, ut64 addr) {
 	RAnalBlock *bb = ds->_bbget_bb;
 	if (bb && ds->_bbget_fcn == fcn && r_anal_block_contains (bb, addr)) {
 		const bool aligned = r_anal_is_aligned (core->anal, addr);
-		if (!core->anal->opt.jmpmid || !aligned || r_anal_block_op_starts_at (bb, addr)) {
+		if (!core->anal->opt.jmpmid || !aligned) {
+			return bb;
+		}
+		// Sequential disassembly asks for the same or the next instruction.
+		const ut64 offset = addr - bb->addr;
+		const int i = ds->_bbget_op;
+		if (i < bb->ninstr && r_anal_bb_offset_inst (bb, i) == offset) {
+			return bb;
+		}
+		if (i + 1 < bb->ninstr && r_anal_bb_offset_inst (bb, i + 1) == offset) {
+			ds->_bbget_op++;
+			return bb;
+		}
+		if (r_anal_block_op_starts_at (bb, addr)) {
 			return bb;
 		}
 	}
 	bb = r_anal_function_bbget_in (core->anal, fcn, addr);
 	ds->_bbget_fcn = bb? fcn: NULL;
 	ds->_bbget_bb = bb;
+	ds->_bbget_op = 0;
 	return bb;
 }
 
@@ -787,6 +802,13 @@ static void ds_refresh_refs(RDisasmState *ds) {
 	ds->flagspace_ports = r_flag_space_get (core->flags, "ports");
 }
 
+#define DS_MAX_COLS 1024
+// column settings turn into padding on every line, keep them within what a screen can show
+static int ds_config_cols(RCore *core, const char *key) {
+	const st64 cols = (st64)r_config_get_i (core->config, key);
+	return (int)R_CLAMP (cols, 0, DS_MAX_COLS);
+}
+
 static RDisasmState *ds_init(RCore *core, bool for_json) {
 	RDisasmState *ds = R_NEW0 (RDisasmState);
 	ds->mid_oplen = -1;
@@ -852,9 +874,9 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	ds->show_utf8 = r_config_get_i (core->config, "scr.utf8");
 	ds->acase = r_config_get_b (core->config, "asm.ucase");
 	ds->capitalize = r_config_get_b (core->config, "asm.capitalize");
-	ds->atabs = r_config_get_i (core->config, "asm.tabs");
+	ds->atabs = ds_config_cols (core, "asm.tabs");
 	ds->atabsonce = r_config_get_b (core->config, "asm.tabs.once");
-	ds->atabsoff = r_config_get_i (core->config, "asm.tabs.off");
+	ds->atabsoff = ds_config_cols (core, "asm.tabs.off");
 	ds->midflags = r_config_get_i (core->config, "asm.flags.middle");
 	ds->asm_flags_right = r_config_get_i (core->config, "asm.flags.right");
 	ds->midbb = r_config_get_i (core->config, "asm.bbmiddle");
@@ -908,11 +930,11 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	ds->show_offdec = r_config_get_i (core->config, "asm.addr.base") == 10;
 	ds->show_bbline = r_config_get_i (core->config, "asm.lines.bb");
 	ds->show_section = r_config_get_i (core->config, "asm.section");
-	ds->show_section_col = r_config_get_i (core->config, "asm.section.col");
+	ds->show_section_col = ds_config_cols (core, "asm.section.col");
 	ds->show_section_perm = r_config_get_i (core->config, "asm.section.perm");
 	ds->show_section_name = r_config_get_i (core->config, "asm.section.name");
 	ds->show_symbols = r_config_get_i (core->config, "asm.symbol");
-	ds->show_symbols_col = r_config_get_i (core->config, "asm.symbol.col");
+	ds->show_symbols_col = ds_config_cols (core, "asm.symbol.col");
 	ds->asm_instr = r_config_get_i (core->config, "asm.instr");
 	ds->show_switch = r_config_get_b (core->config, "asm.switch");
 	ds->show_emu = r_config_get_b (core->config, "asm.emu");
@@ -987,7 +1009,7 @@ static RDisasmState *ds_init(RCore *core, bool for_json) {
 	ds->show_refptr = r_config_get_i (core->config, "asm.refptr");
 	ds->show_calls = r_config_get_i (core->config, "asm.cmt.calls");
 	ds->show_family = r_config_get_i (core->config, "asm.family");
-	ds->cmtcol = r_config_get_i (core->config, "asm.cmt.col");
+	ds->cmtcol = ds_config_cols (core, "asm.cmt.col");
 	ds->show_cmt_esil = r_config_get_b (core->config, "asm.cmt.esil");
 	ds->show_cmt_pseudo = r_config_get_b (core->config, "asm.cmt.pseudo");
 	ds->show_cmt_reguse = r_config_get_b (core->config, "asm.cmt.reguse");
@@ -2107,15 +2129,15 @@ static int handleMidFlags(RCore *core, RDisasmState *ds, bool print) {
 		return 0;
 	}
 
-	i = 1;
-	if (ds->oplen > 2 && !core->flags->mask && ds->at <= UT64_MAX - ds->oplen) {
-		const RFlagsAtOffset *next = r_skiplist_get_geq_key (core->flags->by_addr, ds->at + 1);
-		if (!next || next->addr - ds->at >= (ut64)ds->oplen) {
-			return 0;
+	const bool jump = ds->oplen > 2 && !core->flags->mask && ds->at <= UT64_MAX - ds->oplen;
+	for (i = 1; i < ds->oplen; i++) {
+		if (jump) {
+			const RFlagsAtOffset *next = r_skiplist_get_geq_key (core->flags->by_addr, ds->at + i);
+			if (!next || next->addr - ds->at >= (ut64)ds->oplen) {
+				return 0;
+			}
+			i = next->addr - ds->at;
 		}
-		i = next->addr - ds->at;
-	}
-	for (; i < ds->oplen; i++) {
 		RFlagItem *fi = r_flag_get_in (core->flags, ds->at + i);
 		if (fi && fi->name) {
 			const char *finame = fi->name;
@@ -2154,17 +2176,26 @@ static int handleMidFlags(RCore *core, RDisasmState *ds, bool print) {
 	return 0;
 }
 
+static int bb_addr_cmp(const void *incoming, const RBNode *in_tree, void *user) {
+	const ut64 addr = *(const ut64 *)incoming;
+	const RAnalBlock *bb = container_of (in_tree, const RAnalBlock, _rb);
+	return (addr > bb->addr) - (addr < bb->addr);
+}
+
 static int handleMidBB(RCore *core, RDisasmState *ds) {
-	int i;
 	ds->hasMidbb = false;
 	R_RETURN_VAL_IF_FAIL (core->anal, 0);
-	// Unfortunately, can't just check the addr of the last insn byte since
-	// a bb (and fcn) can be as small as 1 byte, and advancing i based on
-	// bb->size is unsound if basic blocks can nest or overlap
-	for (i = 1; i < ds->oplen; i++) {
-		if (r_anal_get_block_at (core->anal, ds->at + i)) {
+	if (ds->oplen < 2 || ds->at == UT64_MAX) {
+		return 0;
+	}
+	// find the first block starting after the first byte of the instruction
+	ut64 addr = ds->at + 1;
+	RBNode *node = r_rbtree_lower_bound (core->anal->bb_tree, &addr, bb_addr_cmp, NULL);
+	if (node) {
+		const ut64 delta = container_of (node, RAnalBlock, _rb)->addr - ds->at;
+		if (delta < ds->oplen) {
 			ds->hasMidbb = true;
-			return i;
+			return (int)delta;
 		}
 	}
 	return 0;
@@ -3368,6 +3399,7 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 		}
 	}
 	r_anal_op_fini (&ds->asmop);
+	const int left = len;
 	// keep the mnemonic raw; ds_build_op_str applies the pseudo filter once
 	const bool opseudo = core->rasm->pseudo;
 	core->rasm->pseudo = false;
@@ -3399,6 +3431,12 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 			}
 			const int max_meta = 16 + ((3 - ellipsis_width) / 2);
 			int sz = R_MIN (max_meta, meta_size);
+			ut8 meta_buf[32];
+			if (sz > left) {
+				// the item ends after buf
+				r_io_read_at (core->io, ds->at, meta_buf, sz);
+				buf = meta_buf;
+			}
 			ds->asmop.size = sz;
 			r_anal_op_set_bytes (&ds->asmop, 0, buf, sz);
 			const char *tail = (meta_size > max_meta)? ellipsis: "";
@@ -3447,8 +3485,8 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 				break;
 			}
 			}
-			ds->oplen = meta_size;
-			return meta_size;
+			ds->oplen = (int)R_MIN (meta_size, ST32_MAX);
+			return ds->oplen;
 		}
 	}
 
@@ -3500,7 +3538,7 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 		*ba = toupper ((ut8)*ba);
 	}
 	if (meta && meta_size != UT64_MAX) {
-		ds->oplen = meta_size;
+		ds->oplen = (int)R_MIN (meta_size, ST32_MAX);
 	}
 	return ret;
 }
@@ -4126,9 +4164,10 @@ static bool ds_print_meta_infos(RDisasmState *ds, ut8* buf, int len, int idx, in
 		RIntervalNode *node = *it;
 		RAnalMetaItem *mi = node->data;
 		ut64 mi_size = r_meta_node_size (node);
+		// the listing counts bytes with int
+		const int mi_len = (int)R_MIN (mi_size, ST32_MAX);
+		const int mi_left = (int)R_MIN (mi_size - (ds->at - node->start), ST32_MAX);
 		char *out = NULL;
-		int hexlen;
-		int delta;
 		if (fmi && mi != fmi) {
 			continue;
 		}
@@ -4156,17 +4195,19 @@ static bool ds_print_meta_infos(RDisasmState *ds, ut8* buf, int len, int idx, in
 					COLOR (ds, color_btext), out, COLOR_RESET (ds),
 					mi_size);
 			free (out);
-			delta = ds->at - node->start;
-			ds->oplen = mi_size - delta;
-			{
-				int k;
-				for (k = 1; k < ds->oplen; k++) {
-					ut64 next_meta_size = 0;
-					RAnalMetaItem *next_mi = r_meta_get_at (core->anal, ds->at + k, R_META_TYPE_STRING, &next_meta_size);
-					if (next_mi && next_mi != mi) {
-						ds->oplen = k;
-						break;
+			ds->oplen = mi_left;
+			if (mi_left > 1) {
+				// stop at the next string that starts inside this one
+				RVecIntervalNodePtr *nexts = r_meta_get_all_intersect (core->anal, ds->at + 1, mi_left - 1, R_META_TYPE_STRING);
+				if (nexts) {
+					RIntervalNode **next;
+					R_VEC_FOREACH (nexts, next) {
+						const ut64 start = (*next)->start;
+						if (start > ds->at && start - ds->at < ds->oplen) {
+							ds->oplen = (int)(start - ds->at);
+						}
 					}
+					RVecIntervalNodePtr_free (nexts);
 				}
 			}
 			ds->asmop.size = ds->oplen;
@@ -4181,79 +4222,46 @@ static bool ds_print_meta_infos(RDisasmState *ds, ut8* buf, int len, int idx, in
 		}
 		case R_META_TYPE_HIDE:
 			r_cons_printf (cons, "(%"PFMT64d" bytes hidden)", mi_size);
-			ds->asmop.size = mi_size;
-			ds->oplen = mi_size;
+			ds->asmop.size = mi_len;
+			ds->oplen = mi_len;
 			ret = true;
 			break;
 		case R_META_TYPE_RUN:
 			ds_print_meta_run (ds, mi->str, mi_size);
-			ds->asmop.size = mi_size;
-			ds->oplen = mi_size;
+			ds->asmop.size = mi_len;
+			ds->oplen = mi_len;
 			// the remaining nodes may be gone
 			RVecIntervalNodePtr_free (metas);
 			return true;
 		case R_META_TYPE_DATA:
-			hexlen = len - idx;
-			delta = ds->at - node->start;
-			if (mi_size < hexlen) {
-				hexlen = mi_size;
-			}
-			ds->oplen = mi_size - delta;
 			core->print->flags &= ~R_PRINT_FLAGS_HEADER;
-			int size = mi_size;
-			ut8 *b = malloc (mi_size);
-			if (b) {
-				int limit = r_config_get_i (core->config, "hex.cols");
-				int delta = ds->at - node->start;
-#if 0
+			int size = mi_len;
+			ut8 word[sizeof (ut64)] = {0};
+			r_io_read_at (core->io, ds->at, word, R_MIN (mi_len, (int)sizeof (word)));
+			if (!ds_print_data_type (ds, word, ds->hint? ds->hint->immbase: 0, mi_len)) {
+				const ut64 delta = ds->at - node->start;
+				const int cols = r_config_get_i (core->config, "hex.cols");
+				size = R_MIN (R_MAX (cols, 1), mi_left);
+				RPrint p = *core->print;
+				p.flags &= ~R_PRINT_FLAGS_OFFSET;
+				p.flags |= R_PRINT_FLAGS_TRIMLAST;
+				if (size > len - idx) {
+					// the line ends after buf
+					ut8 *b = calloc (1, size);
+					if (b) {
+						r_io_read_at (core->io, ds->at, b, size);
+						r_print_hexdump (&p, ds->at, b, size, 16, 1, 1);
+						free (b);
+					}
+				} else {
+					r_print_hexdump (&p, ds->at, buf + idx, size, 16, 1, 1);
+				}
 				if (delta > 0) {
 					ds->at -= delta;
+					r_cons_printf (cons, " ; +%" PFMT64u "  (%d)", delta, size);
+				} else {
+					r_cons_printf (cons, " ; +0 ");
 				}
-#endif
-				ds->oplen = R_MIN (mi_size, limit);
-				r_io_read_at (core->io, ds->at, b, mi_size);
-				if (size > 0 && !ds_print_data_type (ds, b, ds->hint? ds->hint->immbase: 0, mi_size)) {
-					int remaining = (size - delta); //  - idx;
-					if (size > delta) {
-						remaining = R_MAX (remaining, 0);
-						// r_cons_printf (cons, "LEFT %d (%d - %d) - %d\n", remaining, size, delta, idx);
-						// remaining = R_MIN (mi_size, remaining - idx);
-						remaining = R_MIN (limit, remaining);
-						if (remaining == 0) {
-							remaining = limit;
-						}
-						RPrint p = *core->print;
-						p.flags &= ~R_PRINT_FLAGS_OFFSET;
-						p.flags |= R_PRINT_FLAGS_TRIMLAST;
-						if (remaining > (len - delta)) {
-							size_t calloc_size = R_MAX (len, size - delta);
-							if (idx < calloc_size) {
-								ut8 *b = calloc (1, calloc_size);
-								if (b) {
-									memcpy (b, buf, len);
-									r_print_hexdump (&p, ds->at,
-											b + idx, remaining, 16, 1, 1);
-									free (b);
-								}
-							}
-						} else {
-							r_print_hexdump (&p, ds->at,
-									buf + idx, remaining, 16, 1, 1);
-						}
-					} else {
-						r_cons_printf (cons, "hex size=%d hexlen=%d delta=%d",
-								size, hexlen, delta);
-					}
-					size = remaining;
-						// r_cons_printf (cons, "hex size=%d delta=%d\n", size , delta);
-					if (delta > 0) {
-						ds->at -= delta;
-						r_cons_printf (cons, " ; +%d  (%d)", delta, remaining);
-					} else {
-						r_cons_printf (cons, " ; +0 ");
-					}
-				}
-				free (b);
 			}
 			core->print->flags |= R_PRINT_FLAGS_HEADER;
 			ds->asmop.size = size; // (int)size - (node->start - ds->at);
@@ -4278,7 +4286,7 @@ static bool ds_print_meta_infos(RDisasmState *ds, ut8* buf, int len, int idx, in
 				if (len_after > len_before && cons_buf && cons_buf[len_after - 1] == '\n') {
 					r_cons_drop (cons, 1);
 				}
-				ds->oplen = ds->asmop.size = (int)mi_size;
+				ds->oplen = ds->asmop.size = mi_len;
 				R_FREE (ds->line);
 				R_FREE (ds->refline);
 				R_FREE (ds->refline2);
@@ -4416,9 +4424,12 @@ static void ds_print_bytes(RDisasmState *ds) {
 			}
 			pad[padlen] = 0;
 			str = malloc (chrlen + 1);
-			const ut8 *bytes = ds->analop.bytes;
+			ut8 bytes[64] = {0};
+			if (chrlen > 0) {
+				r_io_read_at (core->io, ds->at, bytes, chrlen);
+			}
 			for (i = 0; i < chrlen; i++) {
-				if (bytes && IS_PRINTABLE (bytes[i])) {
+				if (IS_PRINTABLE (bytes[i])) {
 					str[i] = bytes[i];
 				} else {
 					str[i] = '.';
@@ -4442,18 +4453,13 @@ static void ds_print_bytes(RDisasmState *ds) {
 				int minopsz = r_arch_info (core->anal->arch, R_ARCH_INFO_MINOP_SIZE);
 				ds->oplen = minopsz;
 			}
-			if (ds->analop.bytes && ds->analop.size > ds->oplen) {
-				str = r_hex_bin2strdup (ds->analop.bytes, ds->oplen);
-			} else {
-				ut8 *bytes = calloc (ds->oplen, 1);
-				if (bytes) {
-					r_io_read_at (core->io, ds->at, bytes, ds->oplen);
-					str = r_hex_bin2strdup (bytes, ds->oplen);
-					free (bytes);
-				} else {
-					str = strdup ("??");
-				}
+			// the column is cut at nb chars, do not read the whole item
+			ut8 bytes[128] = {0};
+			const int count = R_MAX (R_MIN (ds->oplen, nb), 0);
+			if (count > 0) {
+				r_io_read_at (core->io, ds->at, bytes, count);
 			}
+			str = r_hex_bin2strdup (bytes, count);
 #endif
 			ds->print->cur_enabled = (ds->cursor != -1);
 			if (ds->show_bytes_opcolor) {
@@ -6131,7 +6137,7 @@ static void ds_pre_emulation(RDisasmState *ds) {
 				r_reg_setv (ds->core->anal->reg, "PC", addr + op->size);
 				r_esil_parse (esil, R_STRBUF_SAFEGET (&op->esil));
 				if (op->size > 0) {
-					i += op->size - 1;
+					i += R_MIN (op->size, end - i) - 1;
 				}
 			}
 			ds_update_stackptr (ds, op);
@@ -7486,6 +7492,12 @@ static void ds_print_type_link(RDisasmState *ds, const char *fmt, int size, bool
 	r_print_format (p, ds->at, size <= left? ds_bufat (ds): NULL, size, fmt, R_PRINT_MUSTSEE, NULL, NULL);
 }
 
+// sizes come from hints, types, metadata and blocks: always advance without overflowing the counters
+static int ds_step(RDisasmState *ds, st64 size) {
+	const int left = (ST32_MAX - 1) / R_MAX (1, ds->addrbytes) - ds->index;
+	return (int)R_MAX (1, R_MIN (size, left));
+}
+
 /* Disassemble `count` instructions, or bytes if `count_bytes` is enabled
  *
  * pdu_condition_type is only used if pdu_condition is not NULL
@@ -7712,7 +7724,7 @@ toro:
 		}
 		ds->oplen = ds->analop.size;
 		if (ds_must_strip (ds)) {
-			inc = ds->analop.size;
+			inc = ds_step (ds, ds->analop.size);
 			// inc = ds->asmop.payload + (ds->asmop.payload % ds->core->rasm->dataalign);
 			continue;
 		}
@@ -7789,12 +7801,10 @@ toro:
 				r_cons_printf (core->cons, "(%s)\n", link_type);
 				const ut64 bits = r_anal_type_bitsize (core->anal, link_type);
 				const ut64 size = (bits >> 3) + !!(bits & 7);
-				if (size > ST32_MAX - ds->index) {
-					free (fmt);
-					break;
+				if (size <= ST32_MAX - ds->index) {
+					ds_print_type_link (ds, fmt, size, decoded);
 				}
-				ds_print_type_link (ds, fmt, size, decoded);
-				inc = R_MAX (1, size);
+				inc = ds_step (ds, size);
 				free (fmt);
 				continue;
 			}
@@ -7817,7 +7827,7 @@ toro:
 		R_LOG_DEBUG ("AFTER: ret=%d len=%#x left=%#x ds->addr=%#" PFMT64x " ds->at=%#" PFMT64x " ds->count=%#x ds->lines=%#x",
 			disasm_ret, len, left, ds->addr, ds->at, ds->count, ds->lines);
 		if (disasm_ret == -31337) {
-			inc = ds->oplen; // minopsz maybe? or we should add invopsz
+			inc = ds_step (ds, ds->oplen); // minopsz maybe? or we should add invopsz
 			continue;
 		}
 
@@ -7872,6 +7882,7 @@ toro:
 						break;
 					}
 				}
+				inc = ds_step (ds, inc);
 				if (!ds->sparse) {
 					r_cons_printf (ds->core->cons, "..\n");
 					ds->sparse = true;
@@ -7963,7 +7974,7 @@ toro:
 			if (bb) {
 				if (bb->folded) {
 					r_cons_printf (core->cons, "[+] Folded BB [..0x%08"PFMT64x"]\n", ds->at + bb->size);
-					inc = bb->size;
+					inc = ds_step (ds, bb->size);
 		r_anal_op_fini (&ds->analop);
 					continue;
 				}
@@ -7995,7 +8006,7 @@ toro:
 				int os = core->rasm->config->syntax;
 				// r_asm_set_syntax (core->rasm, R_ARCH_SYNTAX_INTEL);
 				r_arch_config_set_syntax (core->rasm->config, R_ARCH_SYNTAX_INTEL);
-				r_asm_disassemble (core->rasm, &ao, ds_bufat (ds), ds_left (ds) + 5);
+				r_asm_disassemble (core->rasm, &ao, ds_bufat (ds), ds_left (ds));
 				// r_asm_set_syntax (core->rasm, os);
 				r_arch_config_set_syntax (core->anal->config, os);
 				r_anal_op_fini (&ao);
@@ -8165,7 +8176,7 @@ toro:
 		if (inc < 1) {
 			inc = 1;
 		}
-		inc += ds->asmop.payload + (ds->asmop.payload % ds->core->rasm->dataalign);
+		inc = ds_step (ds, (st64)inc + ds->asmop.payload + (ds->asmop.payload % ds->core->rasm->dataalign));
 		r_anal_op_fini (&ds->analop);
 	}
 
@@ -8219,25 +8230,6 @@ toro:
 
 R_API int r_core_print_disasm(RCore *core, ut64 addr, ut8 *buf, int len, int count, enum r_pdu_condition_t pdu_condition_type, const void *pdu_condition, bool count_bytes, bool json, PJ *pj, RAnalFunction *pdf) {
 	return r_core_print_disasm_with_ops (core, addr, buf, len, count, pdu_condition_type, pdu_condition, count_bytes, json, pj, pdf, NULL, false);
-}
-
-static inline bool check_end(int nb_opcodes, int nb_bytes, int i, int j) {
-	if (nb_opcodes > 0) {
-		if (nb_bytes > 0) {
-#if 1
-			const int maxinstrsz = 32;
-			if (nb_bytes < maxinstrsz) {
-				// XXX if bbsize <32 expect invalid in disasm
-				return j < nb_opcodes && i < nb_bytes;
-			}
-			return j < nb_opcodes && i + maxinstrsz < nb_bytes;
-#else
-			return j < nb_opcodes && i < nb_bytes;
-#endif
-		}
-		return j < nb_opcodes;
-	}
-	return i < nb_bytes;
 }
 
 R_API int r_core_print_disasm_instructions_with_buf(RCore *core, ut64 address, ut8 *buf, int nb_bytes, int nb_opcodes) {
@@ -8975,8 +8967,21 @@ R_API int r_core_print_disasm_all(RCore *core, ut64 addr, int l, int len, int mo
 }
 
 R_API int r_core_disasm_pdi_with_buf(RCore *core, ut64 address, ut8 *buf, ut32 nb_opcodes, ut32 nb_bytes, int fmt) {
+	if (!nb_bytes) {
+		return 0;
+	}
+	const size_t addrbytes = buf? 1: core->io->addrbytes;
+	if (!addrbytes || nb_bytes > ST32_MAX) {
+		return -1;
+	}
+	const bool mybuf = !buf;
+	if (mybuf) {
+		buf = malloc (nb_bytes);
+		if (!buf) {
+			return -1;
+		}
+	}
 	bool show_offset = r_config_get_b (core->config, "asm.addr");
-	// bool show_offset_focus = r_config_get_b (core->config, "asm.addr.focus");
 	bool show_bytes = r_config_get_b (core->config, "asm.bytes");
 	bool decode = r_config_get_b (core->config, "asm.decode");
 	bool subnames = r_config_get_b (core->config, "asm.sub.names");
@@ -8987,156 +8992,120 @@ R_API int r_core_disasm_pdi_with_buf(RCore *core, ut64 address, ut8 *buf, ut32 n
 	bool esil = r_config_get_b (core->config, "asm.esil");
 	bool flags = r_config_get_b (core->config, "asm.flags");
 	bool asm_immtrim = r_config_get_b (core->config, "asm.imm.trim");
-	int i = 0, j, ret, err = 0;
-	ut64 addr = core->addr;
+	int err = 0;
 	const char *color_reg = R_CONS_COLOR_DEF (reg, Color_YELLOW);
 	const char *color_num = R_CONS_COLOR_DEF (num, Color_CYAN);
-	const size_t addrbytes = buf ? 1 : core->io->addrbytes;
 
 	if (fmt == 'e') {
 		show_bytes = false;
 		decode = 1;
 	}
 
-	if (nb_opcodes < 1 && nb_bytes < 1) {
-		return 0;
-	}
-	bool mybuf = false;
-	if (!buf) {
-		buf = malloc (nb_bytes);
-		mybuf = true;
-		r_io_read_at (core->io, address, buf, nb_bytes);
-	}
-	addr = address;
-	ut64 addr_end = address + nb_bytes;
-
 	r_cons_break_push (core->cons, NULL, NULL);
 	int midflags = r_config_get_i (core->config, "asm.flags.middle");
 	int midbb = r_config_get_i (core->config, "asm.bbmiddle");
-	int minopsz = r_arch_info (core->anal->arch, R_ARCH_INFO_MINOP_SIZE);
-	int opalign = r_arch_info (core->anal->arch, R_ARCH_INFO_CODE_ALIGN);
-	int opinc = (minopsz < opalign)? opalign: minopsz;
 	bool asmmarks = r_config_get_i (core->config, "asm.marks");
 	r_config_set_b (core->config, "asm.marks", false);
-	i = 0;
-	j = 0;
-	RAnalMetaItem *meta = NULL;
+	RDisasmState ds = {
+		.core = core,
+		.cmtoken = r_config_get (core->config, "asm.cmt.token")
+	};
 	RAnalOp asmop = {0};
 	RPrintImmColors immediate_colors = {0};
-toro:
-	if (!check_end (nb_opcodes, nb_bytes, addrbytes * i, j)) {
-		// fix infinite loop
-		j += opinc;
-	} else for (; check_end (nb_opcodes, nb_bytes, addrbytes * i, j); j++) {
-		if (r_cons_is_breaked (core->cons)) {
+	const ut32 maxinstrsz = 32;
+	const ut64 limit = 1 + (nb_bytes - 1) / addrbytes;
+	bool refill = mybuf;
+	ut32 available = mybuf? 0: nb_bytes;
+	ut32 scan_bytes = available;
+	ut64 base = 0, i = 0;
+	ut32 j;
+	for (j = 0; !nb_opcodes || j < nb_opcodes; j++) {
+		if (base + i > UT64_MAX - address || r_cons_is_breaked (core->cons)) {
 			err = 1;
 			break;
 		}
-		ut64 at = addr + i;
-		if (flags) {
-			if (fmt != 'e') { // pie
-				RFlagItem *item = r_flag_get_in (core->flags, at);
-				if (item) {
-					if (show_offset) {
-						print_offset_font (core, r_config_get (core->config, "scr.font.addr"), at, 0, 0, NULL);
-					}
-					r_cons_printf (core->cons, "  %s:\n", item->name);
+		const ut64 at = address + base + i;
+		if (i * addrbytes >= scan_bytes) {
+			if (!refill || base + i >= limit) {
+				break;
+			}
+			const int n = r_io_nread_at (core->io, at, buf, nb_bytes);
+			if (n < 1) {
+				break;
+			}
+			available = n;
+			// Refill at an instruction boundary unless this is the last chunk.
+			refill = nb_opcodes && available == nb_bytes && available > maxinstrsz;
+			scan_bytes = refill? available - maxinstrsz: available;
+			base += i;
+			i = 0;
+		}
+		const size_t offset = addrbytes * i;
+		const ut32 left = available - offset;
+		ds.at = at;
+		if (flags && fmt != 'e') {
+			RFlagItem *item = r_flag_get_in (core->flags, at);
+			if (item) {
+				if (show_offset) {
+					print_offset_font (core, r_config_get (core->config, "scr.font.addr"), at, 0, 0, NULL);
 				}
-			} // do not show flags in pie
+				r_cons_printf (core->cons, "  %s:\n", item->name);
+			}
 		}
 		if (show_offset) {
 			print_offset_font (core, r_config_get (core->config, "scr.font.addr"), at, 0, 0, NULL);
 		}
-		ut64 meta_start = at;
 		ut64 meta_size = 0;
-		meta = r_meta_get_at (core->anal, meta_start, R_META_TYPE_ANY, &meta_size);
+		RAnalMetaItem *meta = r_meta_get_at (core->anal, at, R_META_TYPE_ANY, &meta_size);
 		if (meta) {
 			switch (meta->type) {
 			case R_META_TYPE_DATA:
-				i += meta_size;
-				{
-					ut64 at = addr + i;
-					int hexlen = nb_bytes - i;
-					int delta = at - meta_start;
-					if (meta_size < hexlen) {
-						hexlen = meta_size;
-					}
-					core->print->flags &= ~R_PRINT_FLAGS_HEADER;
-					int size = R_MIN (meta_size, nb_bytes - i);
-					RDisasmState ds = {0};
-					ds.core = core;
-					ut8 *b = malloc (meta_size);
-					if (b) {
-						r_io_read_at (core->io, at, b, meta_size);
-						if (size > 0 && !ds_print_data_type (&ds, b, 0, meta_size)) {
-							r_cons_printf (core->cons, "hex length=%d delta=%d\n", size, delta);
-							r_print_hexdump (core->print, at, buf + i, hexlen - delta, 16, 1, 1);
-						} else {
-							r_cons_newline (core->cons);
-						}
-						free (b);
-					}
-					ret = true;
+				if (meta_size && meta_size <= left && !ds_print_data_type (&ds, buf + offset, 0, meta_size)) {
+					RPrint p = *core->print;
+					p.flags &= ~(R_PRINT_FLAGS_HEADER | R_PRINT_FLAGS_OFFSET);
+					r_print_hexdump (&p, at, buf + offset, meta_size, 16, 1, 1);
+				} else {
+					r_cons_newline (core->cons);
 				}
-				continue;
+				// fallthrough
 			case R_META_TYPE_STRING:
 			case R_META_TYPE_FORMAT:
 			case R_META_TYPE_MAGIC:
-				// r_cons_printf (core->cons, ".magic : %s\n", meta->str);
-				i += meta_size;
+				i += R_MIN (R_MAX (meta_size, 1), limit - i);
 				continue;
-			case R_META_TYPE_RUN:
-				/* TODO */
-				break;
 			default:
 				break;
 			}
 		}
-		r_asm_set_pc (core->rasm, addr + i);
-		r_core_seek_arch_bits (core, addr + i);
-		ret = r_asm_disassemble (core->rasm, &asmop, buf + addrbytes * i, nb_bytes - addrbytes * i);
-		ret = asmop.size;
+		r_asm_set_pc (core->rasm, at);
+		r_core_seek_arch_bits (core, at);
+		r_asm_disassemble (core->rasm, &asmop, buf + offset, left);
+		int ret = asmop.size;
 		if (midflags || midbb) {
-			RDisasmState ds = {
-				.core = core,
-				.oplen = ret,
-				.at = addr + i,
-				.midflags = midflags
-			};
-			int skip_bytes_flag = 0, skip_bytes_bb = 0;
-			if (midflags) {
-				skip_bytes_flag = handleMidFlags (core, &ds, true);
-			}
-			if (midbb) {
-				skip_bytes_bb = handleMidBB (core, &ds);
-			}
+			ds.oplen = ret;
+			const int skip_bytes_flag = midflags? handleMidFlags (core, &ds, true): 0;
+			const int skip_bytes_bb = midbb? handleMidBB (core, &ds): 0;
 			if (skip_bytes_flag && midflags > R_MIDFLAGS_SHOW) {
-				// asmop.size = ret = skip_bytes_flag;
 				ret = skip_bytes_flag;
 			}
 			if (skip_bytes_bb && skip_bytes_bb < ret) {
-				// asmop.size = ret = skip_bytes_bb;
 				ret = skip_bytes_bb;
 			}
 		}
 		if (fmt == 'C') {
-			const char *comment = r_meta_get_string (core->anal, R_META_TYPE_COMMENT, addr + i);
+			const char *comment = r_meta_get_string (core->anal, R_META_TYPE_COMMENT, at);
 			if (comment) {
-				r_cons_printf (core->cons, "0x%08" PFMT64x " %s\n", addr + i, comment);
+				r_cons_printf (core->cons, "0x%08" PFMT64x " %s\n", at, comment);
 			}
-			i += ret;
+			i += R_MAX (ret, 1);
 			r_anal_op_fini (&asmop);
 			continue;
 		}
-		// r_cons_printf (core->cons, "0x%08"PFMT64x"  ", core->addr+i);
 		if (ret < 1) {
 			err = 1;
-			ret = asmop.size;
-			if (ret < 1) {
-				ret = 1;
-			}
+			ret = 1;
 			if (show_bytes) {
-				r_cons_printf (core->cons, "%18s%02x  ", "", buf[i]);
+				r_cons_printf (core->cons, "%18s%02x  ", "", buf[offset]);
 			}
 			r_cons_println (core->cons, "invalid");
 		} else {
@@ -9148,7 +9117,6 @@ toro:
 				}
 			}
 			asmop.size = ret;
-			ret = asmop.size;
 			if (!asm_instr) {
 				r_cons_newline (core->cons);
 			} else if (!asm_immtrim && (decode || esil)) {
@@ -9156,8 +9124,7 @@ toro:
 					0
 				};
 				char *opstr = NULL;
-				r_anal_op (core->anal, &analop, addr + i,
-					buf + addrbytes * i, nb_bytes - addrbytes * i, R_ARCH_OP_MASK_ALL);
+				r_anal_op (core->anal, &analop, at, buf + offset, left, R_ARCH_OP_MASK_ALL);
 				char *tmpopstr = r_anal_op_tostring (core->anal, &analop);
 				if (fmt == 'e') { // pie
 					const char *esil = R_STRBUF_SAFEGET (&analop.esil);
@@ -9201,10 +9168,9 @@ toro:
 				}
 				if (show_color) {
 					RAnalOp aop = { 0 };
-					RAnalFunction *f = r_anal_get_fcn_in (core->anal, addr + i, R_ANAL_FCN_TYPE_NULL);
+					RAnalFunction *f = r_anal_get_fcn_in (core->anal, at, R_ANAL_FCN_TYPE_NULL);
 					r_anal_op_init (&aop);
-					r_anal_op (core->anal, &aop, addr + i,
-						buf + addrbytes * i, nb_bytes - addrbytes * i, R_ARCH_OP_MASK_BASIC);
+					r_anal_op (core->anal, &aop, at, buf + offset, left, R_ARCH_OP_MASK_BASIC);
 					char *colored = r_print_colorize_opcode_scoped (core->print, asm_str, color_reg, color_num, false, f? f->addr: 0, &immediate_colors);
 					const char *opcolor = color_mnemonics? r_print_color_op_type (core->print, aop.type): Color_RESET;
 					r_cons_printf (core->cons, "%s%s"Color_RESET "\n", opcolor, colored? colored: asm_str);
@@ -9221,12 +9187,6 @@ toro:
 		i += ret;
 	}
 	r_anal_op_fini (&asmop);
-	if ((nb_opcodes > 0 && j < nb_opcodes) && (addr + i < addr_end)) {
-		addr += i;
-		r_io_read_at (core->io, addr, buf, nb_bytes);
-		i = 0;
-		goto toro;
-	}
 	if (mybuf) {
 		free (buf);
 	}
