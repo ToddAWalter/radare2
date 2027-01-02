@@ -1311,6 +1311,50 @@ nop
 EOF
 RUN
 
+NAME=rasm2 ignores DOS EOF after nop with or without a newline
+FILE=--
+CMDS=<<EOF
+rasm2 -a m68k -f hex://6e6f701a
+rasm2 -a m68k -f hex://6e6f700a1a
+EOF
+EXPECT=<<EOF
+4e71
+4e71
+EOF
+RUN
+
+NAME=rasm2 semicolons start source comments and separate inline instructions
+FILE=--
+CMDS=<<EOF
+rasm2 -a m68k -f hex://6e6f70203b20636f6d6d656e74
+rasm2 -a m68k -f hex://6e6f70203b20636f6d6d656e740a
+rasm2 -a m68k -f hex://6e6f70203b207274730a6e6f70
+rasm2 -a m68k 'nop; rts'
+rasm2 -a m68k '.ascii "A;B"; nop'
+EOF
+EXPECT=<<EOF
+4e71
+4e71
+4e714e71
+4e714e75
+413b424e71
+EOF
+RUN
+
+NAME=rasm2 preserves quoted semicolons in files and stdin
+FILE=--
+CMDS=<<EOF
+rasm2 -f scripts/rasm2/comment.asm
+!rasm2 -f - < scripts/rasm2/comment.asm
+!rasm2 -p - < scripts/rasm2/comment.asm
+EOF
+EXPECT=<<EOF
+413b42
+413b42
+413b42
+EOF
+RUN
+
 NAME=rasm2 block comments do not leave holes or misplace labels
 FILE=--
 CMDS=<<EOF
@@ -1349,11 +1393,121 @@ ffff0011feff0015
 EOF
 RUN
 
+NAME=rasm2 m68k branches to forward and backward labels
+FILE=--
+CMDS=<<EOF
+rasm2 -a m68k -e 'bra.w start; nop; start:; rts'
+rasm2 -a m68k -s 0x1000 'start:; bne.b done; nop; done:; bra.w start'
+rasm2 -a m68k 'bsr.s done; nop; done:; rts'
+rasm2 -a m68k 'dbra d0, done; bsr.l done; done:; rts'
+EOF
+EXPECT=<<EOF
+600000044e714e75
+66024e716000fffa
+61024e714e75
+51c8000861ff000000044e75
+EOF
+RUN
+
+NAME=rasm2 m68k recalculates forward labels as branch sizes change
+FILE=--
+CMDS=<<EOF
+rasm2 -a m68k 'bra done; move.l done, d0; done:; rts'
+rasm2 -a m68k 'bra done; nop; done:; rts'
+rasm2 -a m68k 'bra done; done:; rts'
+EOF
+EXPECT=<<EOF
+6006203c000000084e75
+60024e714e75
+600000024e75
+EOF
+RUN
+
+NAME=rasm2 m68k rejects invalid branch targets after sizing
+FILE=--
+CMDS=<<EOF
+rasm2 -a m68k 'bra.b done; done:; rts'
+rasm2 -a m68k 'bra.s far; .fill 128; far:; rts'
+rasm2 -a m68k 'bra far; .fill 32766; far:; rts'
+rasm2 -a m68k 'bra.w missing'
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Cannot assemble 'bra.b done' at line 1
+ERROR: Cannot assemble 'bra.s far' at line 1
+ERROR: Cannot assemble 'bra far' at line 1
+ERROR: Cannot assemble 'bra.w missing' at line 1
+EOF
+RUN
+
 NAME=rasm2 mcs96 assembles branches to forward and backward labels
 FILE=--
 CMDS=rasm2 -a mcs96 -b 16 -s 0x2000 'start:;ret;scall start;lcall callee;sjmp done;ret;done:;ret;callee:;ret'
 EXPECT=<<EOF
 f02ffdef04002001f0f0f0
+EOF
+RUN
+
+NAME=rasm2 SPP macros from includes expand before label resolution
+FILE=--
+CMDS=rasm2 -p -e -a m68k -f scripts/rasm2/macros.asm
+EXPECT=<<EOF
+010012340142000000120142000000120142ff
+EOF
+RUN
+
+NAME=rasm2 SPP macro arguments respect defaults, tokens, quotes and operand commas
+FILE=--
+CMDS=<<EOF
+rasm2 -p '.macro put x,y=2,z=3; .byte x,y,z; .endmacro; put 1; put 4,,6; put 7,8,9'
+rasm2 -p '.macro show x; .ascii "x"; .ascii x; .endmacro; show "a,b"'
+rasm2 -p '.macro put x,xx; .byte xx,x; .endmacro; put 1,2'
+rasm2 -p '.equ y=9; .macro pair x,y; .byte x,y; .endmacro; pair y,2'
+rasm2 -p -a m68k '.macro read src,dst=d0; move.l src,dst; .endmacro; read 0x10(a0, d1.w)'
+rasm2 -p -a x86 -b 32 '.macro load reg,imm=1; mov reg,imm; .endmacro; load eax; load edx,2'
+EOF
+EXPECT=<<EOF
+010203040206070809
+78612c62
+0201
+0902
+20301010
+b801000000ba02000000
+EOF
+RUN
+
+NAME=rasm2 SPP local labels are unique per invocation
+FILE=--
+CMDS=<<EOF
+rasm2 -p -a m68k '.macro step; .local loop; loop: nop; dbra d0,loop; .endmacro; step; step'
+rasm2 -p -a m68k '.macro skip; .local done; bra.b done; nop; done:; .endmacro; skip; skip; rts'
+rasm2 -p -e '.macro span; .local begin,end; begin: .int16 end,begin; end:; .endmacro; span; span'
+EOF
+EXPECT=<<EOF
+4e7151c8fffc4e7151c8fffc
+60024e7160024e714e75
+0004000000080004
+EOF
+RUN
+
+NAME=rasm2 SPP rejects malformed macro calls and definitions without partial output
+FILE=--
+CMDS=<<EOF
+rasm2 -p '.byte 1; .macro put x; .byte x; .endmacro; put'
+rasm2 -p '.macro put x; .byte x; .endmacro; put 1,2'
+rasm2 -p '.macro put x; .byte x; .endmacro; put (1,2]'
+rasm2 -p '.macro put x; .local x; .endmacro'
+rasm2 -p '.macro put x; .byte x'
+rasm2 -p '.macro a; b; .endmacro; .macro b; a; .endmacro; a'
+EOF
+EXPECT=
+EXPECT_ERR=<<EOF
+ERROR: Missing argument 'x' for macro 'put'
+ERROR: Too many arguments for macro 'put'
+ERROR: Invalid arguments to macro 'put'
+ERROR: Duplicate parameter or local 'x' in macro 'put'
+ERROR: Unterminated macro 'put'
+ERROR: Recursive macro 'a'
 EOF
 RUN
 

@@ -411,6 +411,78 @@ static int test_check(void) {
 
 // === r_regex_match_list ===
 
+static int test_truncated_hex_escape(void) {
+	// heap copies let ASan catch reads past the end of the pattern
+	char *pattern = strdup ("\\x");
+	RRegex *rx = r_regex_new (pattern, "e");
+	mu_assert_null (rx, "\\x without digits must be rejected");
+	free (pattern);
+	pattern = strdup ("\\xG");
+	rx = r_regex_new (pattern, "e");
+	mu_assert_null (rx, "\\x without a hex digit must be rejected");
+	free (pattern);
+	pattern = strdup ("a\\x4");
+	rx = r_regex_new (pattern, "e");
+	mu_assert_notnull (rx, "\\x with one digit must compile");
+	mu_assert_eq (r_regex_exec (rx, "a\x04", 0, NULL, 0), 0, "one digit must match its value");
+	r_regex_free (rx);
+	free (pattern);
+	pattern = strdup ("\\x4z");
+	rx = r_regex_new (pattern, "e");
+	mu_assert_notnull (rx, "\\x with one digit followed by non-hex must compile");
+	mu_assert_eq (r_regex_exec (rx, "\x04z", 0, NULL, 0), 0, "non-hex after one digit must be kept");
+	mu_assert_eq (r_regex_exec (rx, "\x04", 0, NULL, 0), R_REGEX_NOMATCH, "non-hex character must not be eaten");
+	r_regex_free (rx);
+	free (pattern);
+	pattern = strdup ("\\x4*");
+	rx = r_regex_new (pattern, "e");
+	mu_assert_notnull (rx, "\\x with one digit followed by quantifier must compile");
+	mu_assert_eq (r_regex_exec (rx, "\x04\x04", 0, NULL, 0), 0, "quantifier after one digit must apply");
+	r_regex_free (rx);
+	free (pattern);
+	mu_end;
+}
+
+static int test_match_list_empty(void) {
+	RRegex *rx = r_regex_new ("b*", "e");
+	mu_assert_notnull (rx, "compile");
+	RList *list = r_regex_match_list (rx, "abbc");
+	mu_assert_notnull (list, "match_list");
+	mu_assert_eq (r_list_length (list), 4, "empty matches must not loop forever");
+	mu_assert_streq ((const char *)r_list_get_n (list, 0), "", "empty match before a");
+	mu_assert_streq ((const char *)r_list_get_n (list, 1), "bb", "non-empty match");
+	mu_assert_streq ((const char *)r_list_get_n (list, 2), "", "empty match before c");
+	mu_assert_streq ((const char *)r_list_get_n (list, 3), "", "empty match at the end");
+	r_list_free (list);
+
+	list = r_regex_match_list (rx, "abb");
+	mu_assert_eq (r_list_length (list), 3, "match reaching the end of the text");
+	mu_assert_streq ((const char *)r_list_get_n (list, 0), "", "empty match before a");
+	mu_assert_streq ((const char *)r_list_get_n (list, 1), "bb", "non-empty match at the end");
+	mu_assert_streq ((const char *)r_list_get_n (list, 2), "", "empty match after bb");
+	r_list_free (list);
+
+	list = r_regex_match_list (rx, "");
+	mu_assert_eq (r_list_length (list), 1, "empty text");
+	r_list_free (list);
+	r_regex_free (rx);
+
+	// compile flags must not leak into execution flags (EXTENDED == NOTBOL, ICASE == NOTEOL)
+	rx = r_regex_new ("^", "ei");
+	mu_assert_notnull (rx, "compile anchor");
+	list = r_regex_match_list (rx, "ab");
+	mu_assert_eq (r_list_length (list), 1, "start anchor must match once");
+	r_list_free (list);
+	r_regex_free (rx);
+	rx = r_regex_new ("$", "ei");
+	mu_assert_notnull (rx, "compile anchor");
+	list = r_regex_match_list (rx, "ab");
+	mu_assert_eq (r_list_length (list), 1, "end anchor must match once");
+	r_list_free (list);
+	r_regex_free (rx);
+	mu_end;
+}
+
 static int test_match_list(void) {
 	RRegex *rx = r_regex_new ("([a-z]+)", "e");
 	mu_assert_notnull (rx, "compile for match_list");
@@ -694,6 +766,8 @@ int main(int argc, char **argv) {
 	mu_run_test (test_check);
 	// mu_run_test (test_run); // r_regex_run not implemented
 	mu_run_test (test_match_list);
+	mu_run_test (test_match_list_empty);
+	mu_run_test (test_truncated_hex_escape);
 	mu_run_test (test_error_messages);
 	mu_run_test (test_nsub);
 

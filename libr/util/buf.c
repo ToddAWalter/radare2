@@ -557,9 +557,9 @@ static size_t buf_format_size(const char *fmt) {
 			R_LOG_ERROR ("Invalid format");
 			return -1;
 		}
-		if (m < 1) {
+		if (m < 1 || m > ST32_MAX / tsize) {
 			R_LOG_ERROR ("Invalid multiply size in format");
-			break;
+			return -1;
 		}
 
 		res += (tsize * m);
@@ -679,10 +679,9 @@ R_API st64 r_buf_fread(RBuffer *b, ut8 *buf, const char *fmt, int n) {
 
 R_API st64 r_buf_fread_n(RBuffer *b, ut8 *buf, size_t buf_sz, const char *fmt, int n) {
 	R_RETURN_VAL_IF_FAIL (b && buf && fmt, -1);
-	// XXX: we assume the caller knows what he's doing
-	size_t fmtsz = buf_format_size (fmt);
-	if (fmtsz > buf_sz) {
-		R_LOG_ERROR ("Cannot read");
+	size_t size;
+	if (n < 0 || r_mul_overflow (buf_format_size (fmt), (size_t)n, &size) || size > buf_sz) {
+		R_LOG_ERROR ("Format does not fit in the destination buffer");
 		return -1;
 	}
 	RBuffer *dst = r_buf_new_with_pointers (buf, buf_sz, false);

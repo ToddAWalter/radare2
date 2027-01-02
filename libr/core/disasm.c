@@ -6,6 +6,7 @@
 #include <r_core_priv.h>
 #include <r_vec.h>
 #include "../anal/signature_priv.h"
+#include "../flag/flag_priv.h"
 #include "../util/print_priv.h"
 #include "switch.h"
 
@@ -423,7 +424,7 @@ static char *ds_esc_str(RDisasmState *ds, const char *str, int len, const char *
 static void ds_print_ptr(RDisasmState *ds, int len, int idx);
 static void ds_print_demangled(RDisasmState *ds);
 static void ds_print_str(RDisasmState *ds, const char *str, int len, ut64 refaddr);
-static char *ds_sub_jumps(RDisasmState *ds, const char *str);
+static char *ds_sub_jumps(RDisasmState *ds, const char *str, bool for_json);
 static void ds_start_line_highlight(RDisasmState *ds);
 static void ds_end_line_highlight(RDisasmState *ds);
 static bool line_highlighted(RDisasmState *ds);
@@ -1452,7 +1453,7 @@ static void ds_build_op_str(RDisasmState *ds, bool print_color) {
 			RVecAnalRef_free (refs);
 		}
 	}
-	char *res = ds_sub_jumps (ds, ds->opstr);
+	char *res = ds_sub_jumps (ds, ds->opstr, false);
 	if (res) {
 		free (ds->opstr);
 		ds->opstr = res;
@@ -1544,7 +1545,7 @@ static void ds_build_op_str(RDisasmState *ds, bool print_color) {
 						if (fsname && R_STR_CMP_ANY (fsname, "format", "segments", "sections", R_FLAGS_FS_REGISTERS)) {
 							// ignore
 						} else {
-							const char *n = (core->flags->realnames) ? fi->realname? fi->realname: fi->name: fi->name;
+							const char *n = flag_item_name (core->flags, fi, false);
 							if (strlen (n) > 3) {
 								char *opstrx = r_str_ndup (ds->opstr, ox - ds->opstr);
 								char *newox = r_str_newf ("%s%s%s", opstrx, n, e);
@@ -2557,18 +2558,8 @@ static void ds_show_functions(RDisasmState *ds) {
 	if (!f) {
 		return;
 	}
-	char *fcn_name;
-	bool fcn_name_alloc = false; // whether fcn_name needs to be freed by this function
-	if (demangle) {
-		fcn_name = r_bin_demangle (core->bin->cur, lang, f->name, f->addr, keep_lib);
-		if (fcn_name) {
-			fcn_name_alloc = true;
-		} else {
-			fcn_name = f->name;
-		}
-	} else {
-		fcn_name = f->name;
-	}
+	char *demangled = demangle? r_bin_demangle (core->bin->cur, lang, f->name, f->addr, keep_lib): NULL;
+	char *fcn_name = demangled? demangled: f->name;
 	RCons *cons = ds->core->cons;
 	ds_begin_function_line (ds);
 	const char *pinstr = f->pin? f->pin: "";
@@ -2653,8 +2644,8 @@ static void ds_show_functions(RDisasmState *ds) {
 		// show function's realname in the signature if realnames are enabled
 		if (core->flags->realnames) {
 			RFlagItem *flag = r_flag_get (core->flags, fcn_name);
-			if (flag && flag->realname) {
-				fcn_name = flag->realname;
+			if (flag) {
+				fcn_name = flag_item_name (core->flags, flag, true);
 			}
 		}
 
@@ -2759,9 +2750,7 @@ static void ds_show_functions(RDisasmState *ds) {
 	}
 	ds->show_varsum = o_varsum;
 	r_anal_function_vars_cache_fini (&vars_cache);
-	if (fcn_name_alloc) {
-		free (fcn_name);
-	}
+	free (demangled);
 	{
 		RListIter *iter;
 		char *imp;
@@ -3228,12 +3217,10 @@ static bool ds_show_flags(RDisasmState *ds, bool overlapped) {
 				docolon = false;
 			} else {
 				const char *lang = r_config_get (core->config, "bin.lang");
-				char *name = r_bin_demangle (core->bin->cur, lang, flag->realname, flag->addr, keep_lib);
+				const char *real = core->flags->realnames? flag_item_name (core->flags, flag, true): flag->realname;
+				char *name = r_bin_demangle (core->bin->cur, lang, real, flag->addr, keep_lib);
 				if (!name) {
-					const char *n = flag->realname? flag->realname: flag->name;
-					if (n) {
-						name = strdup (n);
-					}
+					name = strdup (real);
 				}
 				if (name) {
 					r_str_ansi_strip (name);
@@ -3387,7 +3374,7 @@ static int ds_disassemble(RDisasmState *ds, ut8 *buf, int len) {
 	}
 	if (ds->hint) {
 		if (ds->hint->bits) {
-			if (!ds->core->anal->opt.ignbithints) {
+			if (!ds->core->anal->opt.ignbithints && ds->hint->bits != core->anal->config->bits) {
 				r_config_set_i (core->config, "asm.bits", ds->hint->bits);
 			}
 		}
@@ -6854,42 +6841,6 @@ static char *_find_next_number(char *op) {
 	return NULL;
 }
 
-#if 0
-static bool set_jump_realname(RDisasmState *ds, ut64 addr, const char **kw, const char **name) {
-return true;
-	RFlag *f = ds->core->flags;
-	if (!f) {
-		return false;
-	}
-	if (!ds->asm_demangle && !f->realnames) {
-		// nothing to do, neither demangled nor regular realnames should be shown
-		return false;
-	}
-	RFlagItem *flag_sym = r_flag_get_by_spaces (f, true, addr, R_FLAGS_FS_SYMBOLS, NULL);
-	if (!flag_sym || !flag_sym->realname) {
-		// nothing to replace
-		return false;
-	}
-	if (!flag_sym->demangled && !f->realnames) {
-		// realname is not demangled and we don't want to show non-demangled realnames
-		return false;
-	}
-	*name = flag_sym->realname;
-	RFlagItem *flag_mthd = r_flag_get_by_spaces (f, false, addr, R_FLAGS_FS_CLASSES, NULL);
-	if (!f->realnames) {
-#if 1
-		// for asm.flags.real, we don't want these prefixes
-		if (flag_mthd && flag_mthd->name && r_str_startswith (flag_mthd->name, "method.")) {
-			*kw = "method,";
-		} else {
-			*kw = "sym,";
-		}
-#endif
-	}
-	return true;
-}
-#endif
-
 // encoded destination of a branch whose jump was replaced by a hint (see anal.chain)
 static ut64 ds_unhinted_jump(RDisasmState *ds, ut64 addr) {
 	const RAnalHint *hint = ds->hint;
@@ -6909,13 +6860,12 @@ static ut64 ds_unhinted_jump(RDisasmState *ds, ut64 addr) {
 }
 
 // R2_600 - TODO: this should be moved into r_parse
-static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
+static char *ds_sub_jumps(RDisasmState *ds, const char *str, bool for_json) {
 	RAnal *anal = ds->core->anal;
 	RFlag *f = ds->core->flags;
 	const char* arch = r_config_get (ds->core->config, "asm.arch");
 	const bool x86 = r_str_startswith (arch, "x86");
 	const char *name = NULL;
-	const char *kw = "";
 	if (!ds->subjmp || !anal) {
 		return NULL;
 	}
@@ -6980,39 +6930,16 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 	}
 	RAnalFunction *fcn = r_anal_get_function_at (anal, addr);
 	if (fcn) {
-	//	if (!set_jump_realname (ds, addr, &kw, &name)) {
-			name = fcn->name;
-	//	}
+		name = fcn->name;
 	} else {
-		if (rel) {
-			if (rel->import && rel->import->name) {
-				name = r_bin_name_tostring (rel->import->name);
-			} else if (rel->symbol && rel->symbol->name) {
-				name = r_bin_name_tostring (rel->symbol->name);
-			}
-			if (addr) { //  && *name == '.') {
-				RFlagItem *flag = r_core_flag_get_by_spaces (f, false, addr);
-				if (flag) {
-					if (!r_str_startswith (flag->name, "section")) {
-						name = flag->name;
-						if (f->realnames && flag->realname) {
-							name = flag->realname;
-						}
-					}
-				}
-			}
-		} else {
-			RFlagItem *flag = r_core_flag_get_by_spaces (f, false, addr);
-			if (flag) {
-				// R2R db/anal/jmptbl
-				// adrp x0, segment.DATA //instead-of// adrp x0, section.20.__DATA.__objc_const
-				if (!r_str_startswith (flag->name, "section")) {
-					name = flag->name;
-					if (f->realnames && flag->realname) {
-						name = flag->realname;
-					}
-				}
-			}
+		// R2R db/anal/jmptbl
+		RFlagItem *flag = (!rel || addr)? r_core_flag_get_by_spaces (f, false, addr): NULL;
+		if (flag && !r_str_startswith (flag->name, "section")) {
+			name = flag_item_name (f, flag, !for_json);
+		} else if (rel && rel->import && rel->import->name) {
+			name = r_bin_name_tostring (rel->import->name);
+		} else if (rel && rel->symbol && rel->symbol->name) {
+			name = r_bin_name_tostring (rel->symbol->name);
 		}
 	}
 	if (name) {
@@ -7027,7 +6954,6 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 			ptr = nptr;
 			char *colon = strchr (ptr, ':');
 			bool size_suffix = false;
-			char *suffix_end = NULL;
 			if (colon) {
 				if (x86 && bits == 16) {
 					*colon = '\0';
@@ -7042,7 +6968,6 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 						e = r_str_trim_head_digits (e);
 						if (!*e || IS_SEPARATOR (*e) || *e == 0x1b) {
 							size_suffix = true;
-							suffix_end = e;
 						}
 					}
 					if (size_suffix) {
@@ -7057,31 +6982,22 @@ static char *ds_sub_jumps(RDisasmState *ds, const char *str) {
 				numval = r_num_get (NULL, ptr);
 			}
 			if (numval == addr || numval == encoded) {
-				if (size_suffix && suffix_end) {
-					nptr = suffix_end;
-				} else {
+				if (!size_suffix) {
 					while ((*nptr && !IS_SEPARATOR (*nptr) && *nptr != 0x1b) || (x86 && bits == 16 && colon && *nptr == ':')) {
 						nptr++;
 					}
 				}
-				char *kwname = NULL;
-				if (size_suffix && colon && suffix_end) {
-					kwname = r_str_newf ("%s%s %.*s", kw, name, (int)(suffix_end - colon), colon);
-				} else {
-					kwname = r_str_newf ("%s%s", kw, name);
+				char *numstart = ptr;
+				if (numstart > hstr && numstart[-1] == '@') {
+					numstart--;
 				}
-				if (kwname) {
-					char *numstart = ptr;
-					if (numstart > hstr && numstart[-1] == '@') {
-						numstart--;
-					}
-					// replace the number found here, not its first occurrence: `movw r0, 0` holds a 0 in `r0`
-					char *res = r_str_newf ("%.*s%s%s", (int)(numstart - hstr), hstr, kwname, nptr);
-					if (res) {
-						free (hstr);
-						hstr = res;
-					}
-					free (kwname);
+				// Replace this number, not an earlier match such as the 0 in r0.
+				char *res = size_suffix
+					? r_str_newf ("%.*s%s %s", (int)(numstart - hstr), hstr, name, colon)
+					: r_str_newf ("%.*s%s%s", (int)(numstart - hstr), hstr, name, nptr);
+				if (res) {
+					free (hstr);
+					hstr = res;
 				}
 				break;
 			}
@@ -8241,6 +8157,7 @@ toro:
 	r_reg_arena_pop (core->anal->reg);
 	ut64 res = ds_offset (ds); //-ds->lastfail;
 	ds_free (ds);
+	r_core_seek_arch_bits (core, core->addr);
 	return res;
 }
 
@@ -8365,6 +8282,7 @@ R_API int r_core_print_disasm_instructions_with_buf(RCore *core, ut64 address, u
 	r_cons_break_pop (core->cons);
 	ds_free (ds);
 	r_reg_arena_pop (core->anal->reg);
+	r_core_seek_arch_bits (core, core->addr);
 
 	return len;
 }
@@ -8437,6 +8355,7 @@ R_API int r_core_print_disasm_instructions(RCore *core, int nb_bytes, int nb_opc
 		ret = r_core_print_disasm_instructions_with_buf (core, core->addr, NULL, nb_bytes, nb_opcodes);
 	}
 	r_core_seek (core, ocore_offset, true);
+	r_core_seek_arch_bits (core, ocore_offset);
 	return ret;
 }
 
@@ -8717,7 +8636,7 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 		}
 		char *disasm = strdup (asmop.mnemonic? asmop.mnemonic: "");
 		{
-			char *buf = ds_sub_jumps (ds, disasm);
+			char *buf = ds_sub_jumps (ds, disasm, true);
 			if (buf) {
 				free (disasm);
 				disasm = buf;
@@ -8829,6 +8748,7 @@ R_IPI int r_core_print_disasm_json_ipi(RCore *core, ut64 addr, ut8 *buf, int nb_
 	r_anal_op_fini (&ds->analop);
 	core->addr = old_offset;
 	ds_free (ds);
+	r_core_seek_arch_bits (core, old_offset);
 	if (!result) {
 		pj_o (pj);
 		pj_end (pj);
@@ -9209,6 +9129,7 @@ R_API int r_core_disasm_pdi_with_buf(RCore *core, ut64 address, ut8 *buf, ut32 n
 	ht_uu_free (immediate_colors.assignments);
 	r_config_set_b (core->config, "asm.marks", asmmarks);
 	r_cons_break_pop (core->cons);
+	r_core_seek_arch_bits (core, core->addr);
 	return err;
 }
 
@@ -9219,6 +9140,7 @@ R_API int r_core_disasm_pdi(RCore *core, int nb_opcodes, int nb_bytes, int fmt) 
 		ret = r_core_disasm_pdi_with_buf (core, core->addr, NULL, nb_opcodes, nb_bytes, fmt);
 	}
 	r_core_seek (core, ocore_offset, true);
+	r_core_seek_arch_bits (core, ocore_offset);
 	return ret;
 }
 

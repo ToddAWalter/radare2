@@ -144,7 +144,7 @@ struct grub_xfs_data {
 	grub_disk_t disk;
 	int pos;
 	int bsize;
-	int agsize;
+	grub_uint32_t agsize;
 	struct grub_fshelp_node diropen;
 };
 
@@ -180,9 +180,9 @@ struct grub_xfs_data {
 static inline grub_uint64_t
 grub_xfs_inode_block(struct grub_xfs_data *data,
 	grub_uint64_t ino) {
-	long long int inoinag = GRUB_XFS_INO_INOINAG (data, ino);
-	long long ag = GRUB_XFS_INO_AG (data, ino);
-	long long block;
+	grub_uint64_t inoinag = GRUB_XFS_INO_INOINAG (data, ino);
+	grub_uint64_t ag = GRUB_XFS_INO_AG (data, ino);
+	grub_uint64_t block;
 
 	block = (inoinag >> data->sblock.log2_inop) + ag * data->agsize;
 	block <<= (data->sblock.log2_bsize - GRUB_DISK_SECTOR_BITS);
@@ -560,7 +560,7 @@ grub_xfs_iterate_dir(grub_fshelp_node_t dir,
 				/* The header is skipped, the first direntry is stored
 				from byte 16.  */
 				int pos = 16;
-				int entries;
+				grub_uint32_t entries;
 				int tail_start = (dirblk_size - sizeof (struct grub_xfs_dirblock_tail));
 
 				struct grub_xfs_dirblock_tail *tail;
@@ -585,7 +585,15 @@ grub_xfs_iterate_dir(grub_fshelp_node_t dir,
 					}
 					continue;
 				}
-				entries = (grub_be_to_cpu32 (tail->leaf_count) - grub_be_to_cpu32 (tail->leaf_stale));
+				// live entries cannot outnumber the bytes in the block,
+				// this also keeps the count out of signed overflow range
+				if (grub_be_to_cpu32 (tail->leaf_stale) > grub_be_to_cpu32 (tail->leaf_count)
+					|| grub_be_to_cpu32 (tail->leaf_count) - grub_be_to_cpu32 (tail->leaf_stale) > (grub_uint32_t)dirblk_size) {
+					grub_error (GRUB_ERR_BAD_FS, "invalid XFS directory leaf count");
+					grub_free (dirblock);
+					return 0;
+				}
+				entries = grub_be_to_cpu32 (tail->leaf_count) - grub_be_to_cpu32 (tail->leaf_stale);
 
 				/* Iterate over all entries within this block.  */
 				while (pos < (dirblk_size - (int)sizeof (struct grub_xfs_dir2_entry))) {
@@ -628,7 +636,9 @@ grub_xfs_iterate_dir(grub_fshelp_node_t dir,
 
 					/* Check if last direntry in this block is
 					reached.  */
-					entries--;
+					if (entries > 0) {
+						entries--;
+					}
 					if (!entries) {
 						break;
 					}
@@ -678,6 +688,12 @@ grub_xfs_mount(grub_disk_t disk) {
 	// directory blocks are at most 64 KiB
 	if (log2_bsize + data->sblock.log2_dirblk > 16) {
 		grub_error (GRUB_ERR_BAD_FS, "invalid XFS directory block size");
+		goto fail;
+	}
+
+	// inodes per block and blocks per allocation group are shift counts
+	if (data->sblock.log2_inop > 8 || data->sblock.log2_agblk > 32) {
+		grub_error (GRUB_ERR_BAD_FS, "invalid XFS inode or allocation group geometry");
 		goto fail;
 	}
 

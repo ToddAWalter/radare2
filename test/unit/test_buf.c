@@ -172,6 +172,52 @@ static bool test_r_buf_bytes(void) {
 	mu_end;
 }
 
+static bool test_r_buf_mmap_empty(void) {
+	char *filename = "r2-XXXXXX";
+	int fd = r_file_mkstemp ("", &filename);
+	mu_assert_neq ((long long)fd, -1LL, "mkstemp failed...");
+	close (fd);
+
+	RBuffer *b = r_buf_new_mmap (filename, R_PERM_R);
+	mu_assert_notnull (b, "empty file is opened");
+	mu_assert_eq (r_buf_size (b), 0, "empty file has no bytes");
+
+	r_unref (b);
+	unlink (filename);
+	free (filename);
+	mu_end;
+}
+
+static bool test_r_buf_mmap_resize_empty(void) {
+	char *filename = "r2-XXXXXX";
+	ut8 buf[4] = {0};
+	int fd = r_file_mkstemp ("", &filename);
+	mu_assert_neq ((long long)fd, -1LL, "mkstemp failed...");
+	mu_assert_eq (write (fd, "test", 4), 4, "write failed");
+	close (fd);
+
+	RBuffer *b = r_buf_new_mmap (filename, R_PERM_RW);
+	mu_assert_notnull (b, "r_buf_new_mmap failed");
+	mu_assert_eq (r_buf_read_at (b, 0, buf, sizeof (buf)), 4, "read before resize");
+	mu_assert_memeq (buf, (const ut8 *)"test", 4, "content before resize");
+
+	mu_assert_true (r_buf_resize (b, 0), "resize to 0");
+	mu_assert_eq (r_buf_size (b), 0, "buffer is empty");
+	mu_assert_true (r_buf_read_at (b, 0, buf, sizeof (buf)) < 1, "nothing to read");
+
+	mu_assert_true (r_buf_resize (b, 4), "resize back");
+	mu_assert_eq (r_buf_size (b), 4, "buffer has 4 bytes");
+	mu_assert_eq (r_buf_read_at (b, 0, buf, sizeof (buf)), 4, "read after resize");
+	mu_assert_memeq (buf, (const ut8 *)"\x00\x00\x00\x00", 4, "new bytes are zero");
+
+	r_unref (b);
+	unlink (filename);
+	free (filename);
+	mu_end;
+}
+
+#if !R2__WINDOWS__
+// on windows writes go to a FILE_MAP_COPY view and are lost on resize
 static bool test_r_buf_mmap(void) {
 	char *filename = "r2-XXXXXX";
 	const char content[] = "Something To\nSay Here..";
@@ -199,6 +245,7 @@ static bool test_r_buf_mmap(void) {
 	free (filename);
 	mu_end;
 }
+#endif
 
 static bool test_r_buf_io(void) {
 	const char content[] = "Something To\nSay Here..";
@@ -357,6 +404,27 @@ bool test_r_buf_format(void) {
 	mu_end;
 }
 
+static bool test_r_buf_fread_n(void) {
+	RBuffer *b = r_buf_new_with_bytes ((const ut8 *)"\x01\x02\x03\x04\x05\x06\x07\x08", 8);
+	ut16 a[4] = {0};
+	mu_assert_eq (r_buf_fread_n_at (b, 0, (ut8 *)a, sizeof (a), "S", 4), 8, "exact fit");
+	mu_assert_eq (a[0], 0x0102, "first");
+	mu_assert_eq (a[3], 0x0708, "last");
+	mu_assert_eq (r_buf_tell (b), 0, "cursor is restored");
+
+	memset (a, 0xff, sizeof (a));
+	mu_assert_eq (r_buf_fread_n_at (b, 0, (ut8 *)a, 2, "2S", 1), -1, "format wider than the destination");
+	mu_assert_eq (r_buf_fread_n_at (b, 0, (ut8 *)a, 6, "S", 4), -1, "too many items");
+	mu_assert_eq (r_buf_fread_n_at (b, 0, (ut8 *)a, sizeof (a), "S", -1), -1, "negative count");
+	mu_assert_eq (r_buf_fread_n_at (b, 0, (ut8 *)a, sizeof (a), "z", 2), -1, "invalid format");
+	mu_assert_eq (r_buf_fread_n_at (b, 0, (ut8 *)a, 2, "0c4S", 1), -1, "zero multiplier");
+	mu_assert_eq (r_buf_fread_n_at (b, 0, (ut8 *)a, 2, "1073741824i", 1), -1, "multiplier overflow");
+	mu_assert_memeq ((ut8 *)a, (ut8 *)"\xff\xff\xff\xff\xff\xff\xff\xff", sizeof (a), "destination is untouched");
+
+	r_unref (b);
+	mu_end;
+}
+
 static bool test_r_buf_with_buf(void) {
 	const char content[] = "Something To\nSay Here..";
 	const int length = strlen (content); // 23;
@@ -461,7 +529,11 @@ bool test_r_buf_slice_too_big(void) {
 int all_tests(void) {
 	mu_run_test (test_r_buf_cache);
 	mu_run_test (test_r_buf_bytes);
+#if !R2__WINDOWS__
 	mu_run_test (test_r_buf_mmap);
+#endif
+	mu_run_test (test_r_buf_mmap_empty);
+	mu_run_test (test_r_buf_mmap_resize_empty);
 	mu_run_test (test_r_buf_with_buf);
 	mu_run_test (test_r_buf_slice);
 	mu_run_test (test_r_buf_file);
@@ -473,6 +545,7 @@ int all_tests(void) {
 	mu_run_test (test_r_buf_sparse2);
 	mu_run_test (test_r_buf_bytes_steal);
 	mu_run_test (test_r_buf_format);
+	mu_run_test (test_r_buf_fread_n);
 	mu_run_test (test_r_buf_get_string);
 	mu_run_test (test_r_buf_get_string_nothing);
 	mu_run_test (test_r_buf_slice_too_big);

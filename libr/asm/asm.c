@@ -6,6 +6,7 @@
 #include <spp/spp.h>
 #include <config.h>
 #include "r2plugins.h"
+#include "asm_source.h"
 
 R_LIB_VERSION(r_asm);
 
@@ -130,11 +131,6 @@ typedef struct {
 	RMuta *muta;
 	RMutaSession *encoder;
 } AsmCharset;
-
-static bool asm_directive(const char *input, const char *name) {
-	size_t len = strlen (name);
-	return !strncmp (input, name, len) && (!input[len] || isspace ((ut8)input[len]));
-}
 
 static int asm_parse_string(char *input, char **text) {
 	input = (char *)r_str_trim_head_ro (input);
@@ -825,44 +821,17 @@ R_API int r_asm_disassemble(RAsm *a, RAnalOp *op, const ut8 *buf, int len) {
 
 typedef int(*Ase)(RAsm *a, RAnalOp *op, const char *buf);
 
-static bool is_hash_comment(const char *line, const char *hash, bool hash_indirect) {
-	if (R_BETWEEN ('0', hash[1], '9') || hash[1] == '-') {
-		return false;
-	}
-	if (hash[1] == '+') {
-		const char *number = hash + 2;
-		number += strspn (number, " \t");
-		if (isdigit ((ut8)*number)) {
-			return r_str_trim_head_ro (line) == hash;
+static void asm_strip_dos_eof(char *src, size_t len) {
+	// Keep line endings for semicolon comment detection.
+	while (len && IS_WHITECHAR ((ut8)src[len - 1])) {
+		len--;
+		if (src[len] == '\x1a') {
+			src[len] = 0;
 		}
 	}
-	if (hash[1] == '$' || hash[1] == '%' || (hash_indirect && hash[1] == '(')) {
-		return r_str_trim_head_ro (line) == hash;
-	}
-	const char *comma = memchr (line, ',', hash - line);
-	if (!comma) {
-		return true;
-	}
-	for (comma++; comma < hash && isspace ((ut8)*comma); comma++) {
-	}
-	return comma != hash;
 }
 
-static char *asm_find_unquoted(char *str, const char *chars) {
-	bool quoted = false;
-	for (; *str; str++) {
-		if (quoted && *str == '\\' && str[1]) {
-			str++;
-		} else if (*str == '"') {
-			quoted = !quoted;
-		} else if (!quoted && strchr (chars, *str)) {
-			return str;
-		}
-	}
-	return NULL;
-}
-
-static char *asm_prepare_source(RAsm *a, char *source) {
+static void asm_split_statements(char *source) {
 	char *p = source;
 	while ((p = asm_find_unquoted (p, ","))) {
 		if (p[1] == ',') {
@@ -871,38 +840,12 @@ static char *asm_prepare_source(RAsm *a, char *source) {
 		}
 		p++;
 	}
-	char *nl = strchr (source, '\n');
-	const bool semicolon_comments = nl && strchr (nl + 1, '\n');
-	const bool hash_indirect = !r_str_casecmp (r_str_get (R_UNWRAP3 (a, config, arch)), "lh5801");
-	char *line = source;
-	p = source;
-	while ((p = asm_find_unquoted (p, ";#\n/"))) {
-		char *end = NULL;
-		if (*p == '/' && p[1] == '*') {
-			end = strstr (p + 2, "*/");
-			end = end? end + 2: p + strlen (p);
-		} else if ((*p == ';' && semicolon_comments) || (*p == '#' && is_hash_comment (line, p, hash_indirect))) {
-			end = p + strcspn (p, "\r\n");
-		}
-		if (end) {
-			while (p < end) {
-				if (*p == '\n' || *p == '\r') {
-					line = p + 1;
-				} else {
-					*p = ' ';
-				}
-				p++;
-			}
-		} else {
-			if (*p == '\n' || *p == ';') {
-				line = p + 1;
-			}
-			p++;
-		}
-	}
+}
+
+static char *asm_expand_dollars(RAsm *a, char *source) {
 	RStrBuf sb = {0};
 	char *start = source;
-	p = source;
+	char *p = source;
 	while ((p = asm_find_unquoted (p, "$"))) {
 		char *end = p + 1;
 		char value[32];
@@ -931,6 +874,30 @@ static char *asm_prepare_source(RAsm *a, char *source) {
 		return NULL;
 	}
 	return r_strbuf_drain_nofree (&sb);
+}
+
+static char *asm_prepare_source(RAsm *a, char *source) {
+	const bool macros = a->use_spp && strstr (source, ".macro");
+	// Inside macro calls a double comma omits an argument with a default.
+	if (!macros) {
+		asm_split_statements (source);
+	}
+	char *nl = strchr (source, '\n');
+	asm_strip_comments (a, source, nl && strchr (nl + 1, '\n'));
+	if (!macros) {
+		return asm_expand_dollars (a, source);
+	}
+	char *expanded = asm_expand_macros (source);
+	if (!expanded) {
+		return NULL;
+	}
+	asm_split_statements (expanded);
+	if (!strchr (expanded, '$')) {
+		return expanded;
+	}
+	char *result = asm_expand_dollars (a, expanded);
+	free (expanded);
+	return result;
 }
 
 static char *replace_directives(const char *str) {
@@ -1016,6 +983,7 @@ R_API char *r_asm_list_directives(void) {
 	for (i = 0; directives[i]; i++) {
 		r_strbuf_appendf (sb, "%s\n", directives[i]);
 	}
+	r_strbuf_append (sb, ".macro name [arg,other=default]\n.local label[,label...]\n.endmacro\n");
 	return r_strbuf_drain (sb);
 }
 
@@ -1491,6 +1459,7 @@ R_API RAsmCode *r_asm_assemble_link(RAsm *a, const char *assembly, RAsmLink *lin
 	HtPP *externs = NULL;
 
 	char *buf_token = NULL;
+	int *previous_sizes = NULL;
 	size_t tokens_size = 32;
 	char **tokens = calloc (sizeof (char *), tokens_size);
 	if (!tokens) {
@@ -1514,10 +1483,16 @@ R_API RAsmCode *r_asm_assemble_link(RAsm *a, const char *assembly, RAsmLink *lin
 	size_t bytes_size = 64;
 	acode->bytes = calloc (1, bytes_size);
 
-	char *lbuf = strdup (assembly);
-	if (!lbuf || !acode->assembly || !acode->bytes) {
+	const size_t assembly_len = strlen (assembly);
+	char *lbuf = malloc (assembly_len + 1);
+	if (!lbuf) {
 		goto fail;
 	}
+	memcpy (lbuf, assembly, assembly_len + 1);
+	if (!acode->assembly || !acode->bytes) {
+		goto fail;
+	}
+	asm_strip_dos_eof (lbuf, assembly_len);
 	if (link) {
 		externs = ht_pp_new (htpp_strdup, htpp_freekv, NULL);
 		link->libraries = r_list_newf (free);
@@ -1700,11 +1675,21 @@ R_API RAsmCode *r_asm_assemble_link(RAsm *a, const char *assembly, RAsmLink *lin
 				if (!*ptr_start) {
 					continue;
 				}
+				if (relax_labels && !previous_sizes) {
+					previous_sizes = R_NEWS0 (int, (size_t)ctr + 1);
+					if (!previous_sizes) {
+						goto fail;
+					}
+				}
 				str = r_asm_code_equ_replace (acode, ptr_start);
 				if (!str) {
 					goto fail;
 				}
+				op.hint.size = previous_sizes? previous_sizes[i]: 0;
 				ret = r_asm_assemble_single (a, &op, str, !last_stage);
+				if (previous_sizes) {
+					previous_sizes[i] = ret;
+				}
 				free (str);
 			}
 			if (ret > 0 && (ut64)ret > UT64_MAX - a->pc) {
@@ -1752,6 +1737,7 @@ R_API RAsmCode *r_asm_assemble_link(RAsm *a, const char *assembly, RAsmLink *lin
 	r_muta_free (charset.muta);
 	ht_pp_free (externs);
 	free (lbuf);
+	free (previous_sizes);
 	free (tokens);
 	r_anal_op_fini (&op);
 	if (link && acode->data_offset >= pc) {
@@ -1764,6 +1750,7 @@ fail:
 	ht_pp_free (externs);
 	r_asm_link_fini (link);
 	free (lbuf);
+	free (previous_sizes);
 	free (tokens);
 	r_anal_op_fini (&op);
 	r_asm_code_free (acode);

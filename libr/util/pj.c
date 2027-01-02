@@ -153,26 +153,14 @@ R_API PJ *pj_kN(PJ *j, const char *k, st64 n) {
 R_API PJ *pj_kd(PJ *j, const char *k, double d) {
 	R_RETURN_VAL_IF_FAIL (j && k, j);
 	pj_k (j, k);
-	if (isinf (d)) {
-		pj_s (j, signbit (d)? "-Infinity": "Infinity");
-	} else if (isnan (d)) {
-		pj_s (j, signbit (d)? "-NaN": "NaN");
-	} else {
-		pj_d (j, d);
-	}
+	pj_d (j, d);
 	return j;
 }
 
 R_API PJ *pj_kf(PJ *j, const char *k, float d) {
 	R_RETURN_VAL_IF_FAIL (j && k, j);
 	pj_k (j, k);
-	if (isinf (d)) {
-		pj_s (j, signbit (d)? "-Infinity": "Infinity");
-	} else if (isnan (d)) {
-		pj_s (j, signbit (d)? "-NaN": "NaN");
-	} else {
-		pj_f (j, d);
-	}
+	pj_f (j, d);
 	return j;
 }
 R_API PJ *pj_ki(PJ *j, const char *k, int i) {
@@ -323,6 +311,12 @@ R_API PJ *pj_N(PJ *j, st64 n) {
 
 R_API PJ *pj_f(PJ *j, float f) {
 	R_RETURN_VAL_IF_FAIL (j, NULL);
+	if (isinf (f)) {
+		return pj_s (j, signbit (f)? "-Infinity": "Infinity");
+	}
+	if (isnan (f)) {
+		return pj_s (j, signbit (f)? "-NaN": "NaN");
+	}
 	char numstr[64];
 	snprintf (numstr, sizeof (numstr), "%f", f);
 	pj_comma (j);
@@ -332,6 +326,12 @@ R_API PJ *pj_f(PJ *j, float f) {
 
 R_API PJ *pj_d(PJ *j, double d) {
 	R_RETURN_VAL_IF_FAIL (j, NULL);
+	if (isinf (d)) {
+		return pj_s (j, signbit (d)? "-Infinity": "Infinity");
+	}
+	if (isnan (d)) {
+		return pj_s (j, signbit (d)? "-NaN": "NaN");
+	}
 	char numstr[64];
 	snprintf (numstr, sizeof (numstr), "%.03lf", d);
 	pj_comma (j);
